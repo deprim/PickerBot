@@ -1,13 +1,13 @@
 import {discoverEventPage} from './live.ts';
 
-/** Refresh two catalog pages per minute, retaining prior coverage until a scan completes. */
+/** Refresh one catalog page per minute, retaining prior coverage until a scan completes. */
 export async function refreshCatalog(db:D1Database,now:number):Promise<void> {
   const rows=await db.prepare("SELECT key,payload FROM cache WHERE key IN ('events','catalog-state')").all<any>();
   const stored=new Map(rows.results.map(row=>[row.key,JSON.parse(row.payload)]));
   let state:any=stored.get('catalog-state');
   if(!state || state.started<now-1800)state={cursor:null,events:[],pages:0,started:now};
   let complete=false;
-  for(let page=0;page<2;page++) {
+  for(let page=0;page<1;page++) {
     const data=await discoverEventPage(state.cursor);
     state.events.push(...data.events);
     state.pages++;

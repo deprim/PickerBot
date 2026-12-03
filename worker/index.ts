@@ -70,11 +70,16 @@ async function tick(env:Env):Promise<void> {
     return;
   }
   const now=nowSeconds();
-  const paused=await env.DB.prepare("SELECT 1 FROM cache WHERE key IN ('telegram-backoff','provider-backoff') AND expires>?").bind(now).first();
-  if(paused) return;
-  const queued=await env.DB.prepare("SELECT * FROM predictions WHERE status='queued' OR (status='sent' AND result_status='queued') ORDER BY created_at LIMIT 1").first<any>();
+  // Batch independent reads to avoid repeated D1 client serialization costs.
+  const [pauses,queue,pendingRows]=await env.DB.batch<any>([
+    env.DB.prepare("SELECT 1 FROM cache WHERE key IN ('telegram-backoff','provider-backoff') AND expires>?").bind(now),
+    env.DB.prepare("SELECT * FROM predictions WHERE status='queued' OR (status='sent' AND result_status='queued') ORDER BY created_at LIMIT 1"),
+    env.DB.prepare("SELECT * FROM predictions WHERE status='sent' AND result_status='pending' AND created_at<? AND checked_at<? ORDER BY checked_at,created_at LIMIT 1").bind(now-1800,now-300),
+  ]);
+  if(pauses.results.length) return;
+  const queued=queue.results[0];
   if(queued) {await deliver(env,queued,queued.status==='sent');return;}
-  const pending=await env.DB.prepare("SELECT * FROM predictions WHERE status='sent' AND result_status='pending' AND created_at<? AND checked_at<? ORDER BY checked_at,created_at LIMIT 1").bind(now-1800,now-300).first<any>();
+  const pending=pendingRows.results[0];
   if(pending) {
     await env.DB.prepare('UPDATE predictions SET checked_at=? WHERE match_id=?').bind(now,pending.match_id).run();
     let result:any=null;
@@ -85,15 +90,19 @@ async function tick(env:Env):Promise<void> {
       && result.radiant_team_id===recorded.radiant_team_id && result.dire_team_id===recorded.dire_team_id;
     if(same && typeof result.radiant_win==='boolean') await env.DB.prepare("UPDATE predictions SET winner=?,result_status='queued' WHERE match_id=? AND result_status='pending'").bind(Number(result.radiant_win),pending.match_id).run();
   }
-  const active=await env.DB.prepare('SELECT a.version,m.payload FROM model_active a JOIN model_metadata m ON m.version=a.version WHERE a.id=1').first<any>();
+  const [models,catalogs,known]=await env.DB.batch<any>([
+    env.DB.prepare('SELECT a.version,m.payload FROM model_active a JOIN model_metadata m ON m.version=a.version WHERE a.id=1'),
+    env.DB.prepare("SELECT payload FROM cache WHERE key='events' AND expires>?").bind(now),
+    env.DB.prepare('SELECT match_id FROM predictions WHERE created_at>?').bind(now-86400),
+  ]);
+  const active=models.results[0];
   if(!active) return;
   const metadata=JSON.parse(active.payload);
   metadata.heroes=heroes;
-  const catalog=await env.DB.prepare("SELECT payload FROM cache WHERE key='events' AND expires>?").bind(now).first<any>();
+  const catalog=catalogs.results[0];
   if(!catalog)return;
   const events=JSON.parse(catalog.payload);
   const matches=await internalJson(env,'/admin/live',{});
-  const known=await env.DB.prepare('SELECT match_id FROM predictions WHERE created_at>?').bind(now-86400).all<any>();
   const knownIds=new Set(known.results.map(row=>row.match_id));
   const matchMarket=eventMatcher(events);
   for(const match of matches) {

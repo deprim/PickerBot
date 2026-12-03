@@ -17,10 +17,13 @@ test('incremental catalog retains old coverage until a complete scan, then prune
     return Response.json({events:[{id:String(page),active:true,markets:[]}],next_cursor:page<3?String(page):null});
   });
   await refreshCatalog(db,1000);
+  assert.equal(page,1);
+  assert.deepEqual(cache.get('events').map((e:any)=>e.id),['old','1']);
+  assert.equal(cache.get('catalog-state').cursor,'1');
+  await refreshCatalog(db,1060);
   assert.equal(page,2);
   assert.deepEqual(cache.get('events').map((e:any)=>e.id),['old','1','2']);
-  assert.equal(cache.get('catalog-state').cursor,'2');
-  await refreshCatalog(db,1060);
+  await refreshCatalog(db,1120);
   assert.equal(page,3);
   assert.deepEqual(cache.get('events').map((e:any)=>e.id),['1','2','3']);
   assert.equal(cache.has('catalog-state'),false);
