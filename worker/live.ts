@@ -244,7 +244,7 @@ export async function fetchResult(matchId: number | string): Promise<MatchResult
   const id = integer(matchId);
   if (!id) throw new ProviderError('Invalid match ID');
   let raw: any;
-  try { raw = await fetchJson(`https://api.opendota.com/api/matches/${id}`); }
+  try { raw = await fetchJson(`https://api.opendota.com/api/matches/${id}`,{headers:{'User-Agent':'PickerBot/0.1'}}); }
   catch (error) { if (error instanceof ProviderError && error.status === 404) return null; throw error; }
   if (integer(raw?.match_id) !== id) throw new ProviderError('OpenDota match identity mismatch');
   return { match_id: id, radiant_win: typeof raw.radiant_win === 'boolean' ? raw.radiant_win : null,

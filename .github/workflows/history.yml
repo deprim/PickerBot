@@ -42,6 +42,12 @@ jobs:
           npm run check
           npm test
 
+      - name: Reconcile completed predictions
+        env:
+          MODEL_UPLOAD_URL: ${{ secrets.MODEL_UPLOAD_URL }}
+          MODEL_UPDATE_SECRET: ${{ secrets.MODEL_UPDATE_SECRET }}
+        run: python -m scripts.sync_results
+
       - name: Restore SQLite checkpoint
         id: restore
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

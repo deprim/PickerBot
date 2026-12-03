@@ -1,4 +1,5 @@
-import {parseLiveGame,eventMatcher,discoverEventPage,fetchLive,quotes,fetchResult} from './live.ts';
+import {parseLiveGame,eventMatcher,discoverEventPage,fetchLive,quotes,fetchResult,ProviderError} from './live.ts';
+import {resultsApi} from './results.ts';
 import {refreshCatalog} from './catalog.ts';
 import {send,aggregateStatsText,TelegramFailure} from './telegram.ts';
 import heroes from './heroes.json' with {type:'json'};
@@ -55,7 +56,7 @@ async function tick(env:Env):Promise<void> {
   const [pauses,queue,pendingRows]=await env.DB.batch<any>([
     env.DB.prepare("SELECT 1 FROM cache WHERE key IN ('telegram-backoff','provider-backoff') AND expires>?").bind(now),
     env.DB.prepare("SELECT * FROM predictions WHERE status='queued' OR (status='sent' AND result_status='queued') ORDER BY created_at LIMIT 1"),
-    env.DB.prepare("SELECT * FROM predictions WHERE status='sent' AND result_status='pending' AND created_at<? AND checked_at<? ORDER BY checked_at,created_at LIMIT 1").bind(now-1800,now-300),
+    env.DB.prepare("SELECT * FROM predictions WHERE status='sent' AND result_status='pending' AND created_at<? AND checked_at<? AND NOT EXISTS (SELECT 1 FROM cache WHERE key='result-provider-backoff' AND expires>?) ORDER BY checked_at,created_at LIMIT 1").bind(now-300,now-300,now),
   ]);
   if(pauses.results.length) return;
   const queued=queue.results[0];
@@ -65,7 +66,11 @@ async function tick(env:Env):Promise<void> {
     await env.DB.prepare('UPDATE predictions SET checked_at=? WHERE match_id=?').bind(now,pending.match_id).run();
     let result:any=null;
     try {result=await cached(env,'result:'+pending.match_id,300,()=>fetchResult(pending.match_id));}
-    catch {console.error('Result provider temporarily unavailable');}
+    catch(error) {
+      if(error instanceof ProviderError && error.status===429)await env.DB.prepare('INSERT OR REPLACE INTO cache VALUES(?,?,?)')
+        .bind('result-provider-backoff','true',Math.ceil(Math.max(now+300,error.retryAt??0))).run();
+      console.error('Result provider temporarily unavailable',error instanceof ProviderError?{status:error.status,reason:error.message}:'unknown');
+    }
     const recorded=JSON.parse(pending.payload).match;
     const same=result && String(result.match_id)===pending.match_id && result.league_id===recorded.league_id
       && result.radiant_team_id===recorded.radiant_team_id && result.dire_team_id===recorded.dire_team_id;
@@ -131,6 +136,7 @@ export default {
     })());
   },
   async fetch(request:Request,env:Env):Promise<Response> {
+    if(new URL(request.url).pathname==='/admin/results')return resultsApi(request,env);
     if(new URL(request.url).pathname==='/admin/model' && request.method==='POST') return updateModel(request,env);
     if(new URL(request.url).pathname==='/admin/catalog-refresh' && request.method==='POST') {
       if(!env.MODEL_UPDATE_SECRET || request.headers.get('Authorization')!==`Bearer ${env.MODEL_UPDATE_SECRET}`) return new Response('Forbidden',{status:403});

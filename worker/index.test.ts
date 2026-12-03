@@ -29,3 +29,20 @@ test('permanent Telegram rejection leaves a terminal row instead of poisoning qu
  try {await cron({DB:store});assert.equal((store.db.prepare('SELECT status FROM predictions').get() as any).status,'failed');}
  finally {globalThis.fetch=original;store.db.close();}
 });
+
+test('a confirmed result is counted after five minutes without changing frozen probabilities',async t=>{
+ const store=database();
+ const now=Math.floor(Date.now()/1000);
+ store.db.prepare("INSERT INTO predictions(match_id,created_at,stars,a,b,payload,status,message_id) VALUES('7',?,3,.6,.4,?,'sent',99)")
+  .run(now-600,JSON.stringify({match:{league_id:1,radiant_team_id:2,dire_team_id:3,radiant_team_name:'A',dire_team_name:'B',map_number:1},card:'frozen'}));
+ t.mock.method(globalThis,'fetch',async (url:any)=>String(url).includes('opendota')
+  ?Response.json({match_id:7,radiant_win:false,leagueid:1,radiant_team_id:2,dire_team_id:3})
+  :Response.json({ok:true,result:{message_id:100}}));
+ try {
+  await cron({DB:store});
+  const row:any=store.db.prepare('SELECT * FROM predictions').get();
+  assert.equal(row.winner,0);assert.equal(row.result_status,'queued');assert.equal(row.a,.6);
+  await cron({DB:store});
+  assert.equal((store.db.prepare('SELECT result_status FROM predictions').get() as any).result_status,'sent');
+ }finally{store.db.close();}
+});

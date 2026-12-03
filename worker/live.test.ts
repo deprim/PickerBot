@@ -123,6 +123,14 @@ test('result provider treats 404 as pending and validates matching identity', as
   await assert.rejects(fetchResult(123), /identity mismatch/);
 });
 
+test('result requests identify the bot to the public provider',async t=>{
+  t.mock.method(globalThis,'fetch',async (_url:any,init:any)=>{
+    assert.equal(new Headers(init.headers).get('User-Agent'),'PickerBot/0.1');
+    return Response.json({match_id:123,radiant_win:true,leagueid:1,radiant_team_id:2,dire_team_id:3});
+  });
+  assert.equal((await fetchResult(123))?.radiant_win,true);
+});
+
 test('bounded catalog pages discard large metadata and advance through the internal loader', async t => {
   t.mock.method(globalThis,'fetch',async (url:URL)=>{
     assert.equal(url.searchParams.get('limit'),'1');
