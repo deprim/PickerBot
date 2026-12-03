@@ -97,20 +97,26 @@ function marketInfo(raw: unknown, bestOf: number | null) {
   return { id, type, outcomes, tokens, teams, number, available: m.closed !== true && m.active !== false && m.acceptingOrders !== false };
 }
 export function matchEvent(match: LiveMatch, events: unknown[]): EventLink | null {
-  const teams = pair([match.radiant_team_name, match.dire_team_name]);
-  if (!teams) return null;
-  const candidates = events.flatMap(raw => {
+  return eventMatcher(events)(match);
+}
+export function eventMatcher(events:unknown[]):(match:LiveMatch)=>EventLink|null {
+  // Parse each market once for the whole live batch, rather than once per game.
+  const prepared=events.flatMap(raw=>{
     const e = object(raw);
     if (e.active === false || e.closed === true || e.ended === true) return [];
     const start = Date.parse(text(e.startTime)) / 1000;
     const eventId = typeof e.id === 'number' ? String(integer(e.id) ?? '') : text(e.id);
-    if (!eventId || !Number.isFinite(start) || Math.abs(start - match.start_time) > 12 * 3600) return [];
+    if (!eventId || !Number.isFinite(start)) return [];
     const bestOf = integer(/\(BO([1-5])\)/i.exec(text(e.title))?.[1]);
     const markets = list(e.markets).map(m => marketInfo(m, bestOf)).filter(m => m !== null);
     const pairs = new Set(markets.map(m => m.teams));
-    if (pairs.size !== 1 || !pairs.has(teams)) return [];
-    return [{ e, eventId, bestOf, markets }];
+    if (pairs.size !== 1) return [];
+    return [{ e, eventId, bestOf, markets, start, teams:[...pairs][0] }];
   });
+  return match=>{
+  const teams=pair([match.radiant_team_name,match.dire_team_name]);
+  if(!teams)return null;
+  const candidates=prepared.filter(e=>e.teams===teams && Math.abs(e.start-match.start_time)<=12*3600);
   // Adjacent series between the same teams are deliberately ambiguous.
   if (candidates.length !== 1) return null;
   const { e, eventId, bestOf, markets } = candidates[0];
@@ -122,6 +128,7 @@ export function matchEvent(match: LiveMatch, events: unknown[]): EventLink | nul
     radiantToken: tokens?.get(canonicalTeam(match.radiant_team_name)) ?? null,
     direToken: tokens?.get(canonicalTeam(match.dire_team_name)) ?? null,
     title: text(e.title), slug: text(e.slug), mapNumber: match.map_number };
+  };
 }
 
 export class ProviderError extends Error {

@@ -1,4 +1,4 @@
-import {parseLiveGame,matchEvent,discoverEvents,discoverEventPage,fetchLive,quotes,fetchResult} from './live.ts';
+import {parseLiveGame,eventMatcher,discoverEvents,discoverEventPage,fetchLive,quotes,fetchResult} from './live.ts';
 import {send,aggregateStatsText,TelegramFailure} from './telegram.ts';
 import heroes from './heroes.json' with {type:'json'};
 import {updateModel} from './update.ts';
@@ -98,10 +98,11 @@ async function tick(env:Env):Promise<void> {
   const matches=await internalJson(env,'/admin/live',{});
   const known=await env.DB.prepare('SELECT match_id FROM predictions WHERE created_at>?').bind(now-86400).all<any>();
   const knownIds=new Set(known.results.map(row=>row.match_id));
+  const matchMarket=eventMatcher(events);
   for(const match of matches) {
-    const event:any=matchEvent(match,events);
-    if(!event) continue;
     if(knownIds.has(String(match.match_id))) continue;
+    const event:any=matchMarket(match);
+    if(!event) continue;
     // Steam omits patch. Use pooled history and explicitly disclose the missing patch.
     match.patch='';
     const score=await internalJson(env,'/admin/probe',match);

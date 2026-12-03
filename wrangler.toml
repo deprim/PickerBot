@@ -6,7 +6,7 @@ compatibility_date = "2026-12-03"
 
 [[services]]
 binding = "SELF"
-service = "pickerbot"
+service = "pickerbot-data"
 
 [triggers]
 crons = ["* * * * *"]
