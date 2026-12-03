@@ -4,6 +4,7 @@ import {send,aggregateStatsText,TelegramFailure} from './telegram.ts';
 import heroes from './heroes.json' with {type:'json'};
 import {updateModel} from './update.ts';
 import {predict} from './predict.ts';
+import {makeCard,makeResult} from './messages.ts';
 interface Env { DB:D1Database; SELF:Fetcher; STEAM_WEB_API_KEY:string; TELEGRAM_BOT_TOKEN:string; TELEGRAM_CHANNEL_ID:string; TELEGRAM_WEBHOOK_SECRET:string; MODEL_UPDATE_SECRET?:string; CATALOG_ONLY?:string; }
 const nowSeconds=()=>Math.floor(Date.now()/1000);
 async function internalJson(env:Env,path:string,body:any):Promise<any> {
@@ -27,8 +28,8 @@ async function deliver(env:Env,row:any,result=false):Promise<void> {
   if(!claim.meta.changes) return;
   try {
     const data=JSON.parse(row.payload);
-    const text=result ? `Матч ${data.match.radiant_team_name} — ${data.match.dire_team_name}, карта ${data.match.map_number}\nПобедитель ${row.winner ? data.match.radiant_team_name:data.match.dire_team_name}\nМодель A ${Number(row.a>=0.5)===row.winner?'✅':'❌'} · модель B ${Number(row.b>=0.5)===row.winner?'✅':'❌'}` : data.card;
-    const id=await send(env.TELEGRAM_BOT_TOKEN,env.TELEGRAM_CHANNEL_ID,text,result?row.message_id:undefined);
+    const text=result?makeResult(data,row):data.card;
+    const id=await send(env.TELEGRAM_BOT_TOKEN,env.TELEGRAM_CHANNEL_ID,text,result?row.message_id:undefined,result||data.card_format==='HTML');
     await env.DB.prepare(`UPDATE predictions SET ${column}='sent',${result?'result_message_id':'message_id'}=? WHERE match_id=?`).bind(id,row.match_id).run();
   } catch(error) {
     if(error instanceof TelegramFailure && !error.uncertain) {
@@ -43,26 +44,6 @@ async function deliver(env:Env,row:any,result=false):Promise<void> {
     }
     throw error;
   }
-}
-function pct(p:number):string {return `${(p*100).toFixed(1)}%`;}
-function makeCard(match:any,event:any,score:any,quote:any,metadata:any):string {
-  const favorite=score.a>=.5?match.radiant_team_name:match.dire_team_name;
-  const lines=[event.title,`${match.radiant_team_name} — ${match.dire_team_name} · карта ${match.map_number}`];
-  for(const side of ['radiant','dire']) {
-    lines.push(`\n${match[side+'_team_name']}`);
-    for(const p of match.players.filter((p:any)=>p.side===side)) lines.push(`${p.name || p.account_id} — ${metadata.heroes?.[p.hero_id] || 'Герой #'+p.hero_id}`);
-  }
-  lines.push(`\nИгроки + драфт · ${favorite} ${pct(Math.max(score.a,1-score.a))}`,
-    `Только драфт · ${score.b>=.5?match.radiant_team_name:match.dire_team_name} ${pct(Math.max(score.b,1-score.b))}`,
-    '★'.repeat(score.stars));
-  const band=score.band;
-  lines.push(band && !band.low_sample && band.accuracy!==null ? `Сбывается ${(band.accuracy*100).toFixed(1)} из 100 · N=${band.n}` : `Мало данных для этой уверенности · N=${band?.n ?? 0}`);
-  if(quote) lines.push(`Polymarket · ${match.radiant_team_name} ${pct(quote.p)} · ${match.dire_team_name} ${pct(1-quote.p)}\nКоэффициенты ${(1/quote.p).toFixed(2)} / ${(1/(1-quote.p)).toFixed(2)}\nСнимок ${new Date(quote.at*1000).toISOString()}`);
-  else lines.push('Polymarket · котировка этой карты недоступна');
-  lines.push('\nПочему · вклад в логарифм шансов');
-  for(const factor of score.factors.slice(0,5)) lines.push(factor.text);
-  lines.push(`\nЗадержка источника ${match.delay===null?'неизвестна':match.delay+' с'}. Прогноз зафиксирован ${new Date().toISOString()}`,...score.warnings);
-  return lines.join('\n').slice(0,4000);
 }
 async function tick(env:Env):Promise<void> {
   if(!env.STEAM_WEB_API_KEY || !env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHANNEL_ID) {
@@ -125,7 +106,7 @@ async function tick(env:Env):Promise<void> {
     const card=makeCard(match,event,score,quote,metadata);
     const stillActive=await env.DB.prepare('SELECT version FROM model_active WHERE id=1').first<any>();
     if(stillActive?.version!==active.version) return;
-    const payload=JSON.stringify({match,event,score,quote,card,model_version:active.version});
+    const payload=JSON.stringify({match,event,score,quote,card,card_format:'HTML',model_version:active.version});
     const inserted=await env.DB.prepare('INSERT OR IGNORE INTO predictions(match_id,created_at,stars,a,b,market,payload) VALUES(?,?,?,?,?,?,?)')
       .bind(String(match.match_id),now,score.stars,score.a,score.b,quote?.p ?? null,payload).run();
     if(inserted.meta.changes) await deliver(env,{match_id:String(match.match_id),payload});
@@ -192,7 +173,7 @@ export default {
       COUNT(market) market_n,SUM(CASE WHEN market IS NOT NULL THEN (market>=0.5)=winner ELSE 0 END) market_hits
       FROM predictions JOIN periods ON created_at>=cutoff
       WHERE status='sent' AND winner IS NOT NULL GROUP BY period,stars`).bind(now-7*86400,now-30*86400).all<any>();
-    await send(env.TELEGRAM_BOT_TOKEN,String(message.chat.id),aggregateStatsText(rows.results));
+    await send(env.TELEGRAM_BOT_TOKEN,String(message.chat.id),aggregateStatsText(rows.results),undefined,true);
     return new Response('OK');
   },
 };

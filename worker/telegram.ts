@@ -6,12 +6,13 @@ export class TelegramFailure extends Error {
     super(message); this.retryAfter = retryAfter; this.uncertain = uncertain; this.retryable=retryable;
   }
 }
-export async function send(token: string, chat: string, text: string, reply?: number): Promise<number> {
+export async function send(token: string, chat: string, text: string, reply?: number, html=false): Promise<number> {
   let response: Response;
   try {
     response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({chat_id:chat,text,reply_parameters: reply ? {message_id:reply,allow_sending_without_reply:true}:undefined}),
+      body: JSON.stringify({chat_id:chat,text,parse_mode:html?'HTML':undefined,
+        link_preview_options:{is_disabled:true},reply_parameters: reply ? {message_id:reply,allow_sending_without_reply:true}:undefined}),
       signal: AbortSignal.timeout(10000),
     });
   } catch { throw new TelegramFailure('Telegram transport outcome unknown', 60, true); }
@@ -40,17 +41,20 @@ export function statsText(rows: any[], now: number): string {
   return lines.join('\n');
 }
 export function aggregateStatsText(rows:any[]):string {
-  const lines=['Статистика опубликованных прогнозов'];
+  const lines=['📊 <b>Статистика прогнозов</b>'];
   for(const period of ['7 дней','30 дней','Всё время']) {
     const group=rows.filter(r=>r.period===period);
     const total={n:0,a_hits:0,b_hits:0,market_n:0,market_hits:0};
     for(const row of group) for(const key of Object.keys(total)) (total as any)[key]+=row[key] ?? 0;
-    lines.push(`\n${period} · завершено ${total.n}`);
+    lines.push(`\n<b>${period}</b> · завершено ${total.n}`);
     if(!total.n) {lines.push('Пока нет результатов');continue;}
     for(const row of [{...total,stars:0},...group]) {
       const p=(hits:number,n:number)=>n?`${(100*hits/n).toFixed(1)}% (${n})`:'нет данных';
-      lines.push(`${row.stars?'★'.repeat(row.stars):'Всего'} · A ${p(row.a_hits,row.n)} · B ${p(row.b_hits,row.n)} · рынок ${p(row.market_hits,row.market_n)}`);
+      if(!row.stars)lines.push(`Игроки + драфт: <b>${p(row.a_hits,row.n)}</b>`,
+        `Только драфт: <b>${p(row.b_hits,row.n)}</b>`,`Polymarket: <b>${p(row.market_hits,row.market_n)}</b>`);
+      else lines.push(`${'★'.repeat(row.stars)} · Игроки ${p(row.a_hits,row.n)} · Драфт ${p(row.b_hits,row.n)} · Рынок ${p(row.market_hits,row.market_n)}`);
     }
   }
+  lines.push('\n<i>В скобках — число завершённых матчей. У Polymarket своя выборка.</i>');
   return lines.join('\n');
 }
