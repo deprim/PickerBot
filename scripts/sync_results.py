@@ -16,7 +16,11 @@ def normalize(raw):
         ('radiant_team_id', 'radiant_team_id'), ('dire_team_id', 'dire_team_id'))}
     if any(type(value) is not int or value <= 0 for value in result.values()):
         return None
-    return {**result, 'radiant_win': raw['radiant_win']}
+    duration = raw.get('duration')
+    if duration is not None and (type(duration) is not int or not 0 <= duration <= 7 * 86400):
+        return None
+    return {**result, 'radiant_win': raw['radiant_win'], 'duration': duration,
+            'outcome': 'completed', 'source': 'opendota'}
 
 
 def sync(url, secret):

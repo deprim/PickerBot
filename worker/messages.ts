@@ -54,12 +54,49 @@ export function makeCard(match:any,event:any,score:any,quote:any,metadata:any):s
 
 export function makeResult(data:any,row:any):string {
   const match=data.match;
+  if(row.result_outcome==='cancelled')return '🚫 <b>Карта отменена</b>\nПрогноз не учитывается в статистике.';
+  if(row.result_outcome==='remade')return '🔄 <b>Карта переигрывается</b>\nПрогноз по этой карте не учитывается. Переигровка — отдельный матч.';
   const winner=escapeHtml(row.winner?match.radiant_team_name:match.dire_team_name,56);
   const hit=(p:number)=>Number(p>=.5)===row.winner?'✅ Верно':'❌ Не сбылся';
   const lines=['🏁 <b>Матч завершён</b>',
     `${escapeHtml(match.radiant_team_name,56)} — ${escapeHtml(match.dire_team_name,56)} · Карта ${match.map_number??'неизвестна'}`,
-    '',`🏆 Победитель: <b>${winner}</b>`,'',`Игроки + драфт: <b>${hit(row.a)}</b>`,
+    '',`🏆 Победитель: <b>${winner}</b>`,`⏱ Длительность: ${durationText(row.result_duration)}`,'',`Игроки + драфт: <b>${hit(row.a)}</b>`,
     `Только драфт: <b>${hit(row.b)}</b>`];
   if(row.market!==null && row.market!==undefined)lines.push(`Polymarket: <b>${hit(row.market)}</b>`);
   return lines.join('\n');
+}
+
+function durationText(seconds:number|null|undefined):string {
+  if(seconds===null||seconds===undefined)return 'уточняется';
+  const minutes=Math.floor(seconds/60),rest=String(seconds%60).padStart(2,'0');
+  return minutes>=60?`${Math.floor(minutes/60)}:${String(minutes%60).padStart(2,'0')}:${rest}`:`${minutes}:${rest}`;
+}
+function visibleLength(html:string):number {
+  return html.replace(/<[^>]*>/g,'').replace(/&(amp|lt|gt|quot|apos|#\d+|#x[0-9a-f]+);/gi,(_,entity:string)=>{
+    const named:Record<string,string>={amp:'&',lt:'<',gt:'>',quot:'"',apos:"'"};
+    if(named[entity])return named[entity];
+    const n=entity.startsWith('#x')?parseInt(entity.slice(2),16):parseInt(entity.slice(1),10);
+    return Number.isInteger(n)&&n>=0&&n<=0x10ffff?String.fromCodePoint(n):'?';
+  }).length;
+}
+export function composeCompletion(data:any,row:any):string {
+  const prefix=data.card_format==='HTML'?data.card:escapeHtml(data.card,data.card.length);
+  const full=makeResult(data,row);
+  if(visibleLength(prefix)+2+visibleLength(full)<=4096)return prefix+'\n\n'+full;
+  const winner=escapeHtml(row.winner?data.match.radiant_team_name:data.match.dire_team_name,56);
+  const hit=(p:number)=>Number(p>=.5)===row.winner?'✅':'❌';
+  const short=row.result_outcome==='cancelled'?'🚫 Карта отменена · прогноз не учитывается':
+    row.result_outcome==='remade'?'🔄 Переигровка · прогноз не учитывается':
+    `🏆 ${winner} · ${row.result_duration==null?'?':durationText(row.result_duration)}\nИгроки ${hit(row.a)} · Драфт ${hit(row.b)}`;
+  if(visibleLength(prefix)+2+visibleLength(short)>4096)throw new Error('Frozen card leaves no room for result');
+  return prefix+'\n\n'+short;
+}
+export function resultNotification(data:any,row:any):string {
+  const title=`${escapeHtml(data.match.radiant_team_name,56)} — ${escapeHtml(data.match.dire_team_name,56)} · карта ${data.match.map_number??'неизвестна'}`;
+  const correction=row.result_generation>1?'Уточнение результата · ':'';
+  if(row.result_outcome==='cancelled')return `🚫 ${correction}${title}\nКарта отменена. Прогноз не учитывается.`;
+  if(row.result_outcome==='remade')return `🔄 ${correction}${title}\nПереигровка. Прогноз по этой карте не учитывается.`;
+  const winner=escapeHtml(row.winner?data.match.radiant_team_name:data.match.dire_team_name,56);
+  const hit=(p:number)=>Number(p>=.5)===row.winner?'✅':'❌';
+  return `🏁 ${title}\nПобедитель: <b>${winner}</b> · Игроки + драфт ${hit(row.a)} · Только драфт ${hit(row.b)}`;
 }

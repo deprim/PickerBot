@@ -1,12 +1,13 @@
 import {parseLiveGame,eventMatcher,discoverEventPage,fetchLive,quotes,fetchResult,ProviderError} from './live.ts';
-import {resultsApi} from './results.ts';
+import {resultsApi,applyResults,normalizeResult} from './results.ts';
+import {deliverCompletion} from './completion.ts';
 import {refreshCatalog} from './catalog.ts';
 import {send,aggregateStatsText,TelegramFailure} from './telegram.ts';
 import heroes from './heroes.json' with {type:'json'};
 import {updateModel} from './update.ts';
 import {predict} from './predict.ts';
-import {makeCard,makeResult} from './messages.ts';
-interface Env { DB:D1Database; SELF:Fetcher; STEAM_WEB_API_KEY:string; TELEGRAM_BOT_TOKEN:string; TELEGRAM_CHANNEL_ID:string; TELEGRAM_WEBHOOK_SECRET:string; MODEL_UPDATE_SECRET?:string; CATALOG_ONLY?:string; }
+import {makeCard} from './messages.ts';
+interface Env { DB:D1Database; SELF:Fetcher; STEAM_WEB_API_KEY:string; TELEGRAM_BOT_TOKEN:string; TELEGRAM_CHANNEL_ID:string; TELEGRAM_WEBHOOK_SECRET:string; MODEL_UPDATE_SECRET?:string; CATALOG_ONLY?:string; RESULTS_ONLY?:string; }
 const nowSeconds=()=>Math.floor(Date.now()/1000);
 async function internalJson(env:Env,path:string,body:any):Promise<any> {
   const response=await env.SELF.fetch(`https://internal${path}`,{method:'POST',
@@ -22,16 +23,15 @@ async function cached(env:Env,key:string,ttl:number,loader:()=>Promise<any>):Pro
   await env.DB.prepare('INSERT OR REPLACE INTO cache VALUES(?,?,?)').bind(key,JSON.stringify(data),now+ttl).run();
   return data;
 }
-async function deliver(env:Env,row:any,result=false):Promise<void> {
-  const column=result?'result_status':'status';
+async function deliver(env:Env,row:any):Promise<void> {
+  const column='status';
   // Persist the attempt before sending. Ambiguous sends remain for operator reconciliation.
   const claim=await env.DB.prepare(`UPDATE predictions SET ${column}='sending' WHERE match_id=? AND ${column}='queued'`).bind(row.match_id).run();
   if(!claim.meta.changes) return;
   try {
     const data=JSON.parse(row.payload);
-    const text=result?makeResult(data,row):data.card;
-    const id=await send(env.TELEGRAM_BOT_TOKEN,env.TELEGRAM_CHANNEL_ID,text,result?row.message_id:undefined,result||data.card_format==='HTML');
-    await env.DB.prepare(`UPDATE predictions SET ${column}='sent',${result?'result_message_id':'message_id'}=? WHERE match_id=?`).bind(id,row.match_id).run();
+    const id=await send(env.TELEGRAM_BOT_TOKEN,env.TELEGRAM_CHANNEL_ID,data.card,undefined,data.card_format==='HTML');
+    await env.DB.prepare(`UPDATE predictions SET ${column}='sent',message_id=? WHERE match_id=?`).bind(id,row.match_id).run();
   } catch(error) {
     if(error instanceof TelegramFailure && !error.uncertain) {
       if(!error.retryable) {
@@ -46,21 +46,18 @@ async function deliver(env:Env,row:any,result=false):Promise<void> {
     throw error;
   }
 }
-async function tick(env:Env):Promise<void> {
-  if(!env.STEAM_WEB_API_KEY || !env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHANNEL_ID) {
-    console.log('Waiting for Steam and Telegram configuration');
-    return;
-  }
+async function resultTick(env:Env):Promise<void> {
+  if(!env.TELEGRAM_BOT_TOKEN||!env.TELEGRAM_CHANNEL_ID)return;
   const now=nowSeconds();
   // Batch independent reads to avoid repeated D1 client serialization costs.
   const [pauses,queue,pendingRows]=await env.DB.batch<any>([
-    env.DB.prepare("SELECT 1 FROM cache WHERE key IN ('telegram-backoff','provider-backoff') AND expires>?").bind(now),
-    env.DB.prepare("SELECT * FROM predictions WHERE status='queued' OR (status='sent' AND result_status='queued') ORDER BY created_at LIMIT 1"),
-    env.DB.prepare("SELECT * FROM predictions WHERE status='sent' AND result_status='pending' AND created_at<? AND checked_at<? AND NOT EXISTS (SELECT 1 FROM cache WHERE key='result-provider-backoff' AND expires>?) ORDER BY checked_at,created_at LIMIT 1").bind(now-300,now-300,now),
+    env.DB.prepare("SELECT 1 FROM cache WHERE key IN ('telegram-backoff','completion-backoff') AND expires>?").bind(now),
+    env.DB.prepare("SELECT * FROM predictions WHERE status='sent' AND (result_edit_status IN ('queued','editing') OR (result_status='queued' AND result_edit_status IN ('sent','failed'))) ORDER BY created_at LIMIT 1"),
+    env.DB.prepare("SELECT * FROM predictions WHERE status='sent' AND (result_outcome IS NULL OR (result_outcome='completed' AND result_duration IS NULL)) AND created_at<? AND checked_at<? AND NOT EXISTS (SELECT 1 FROM cache WHERE key='result-provider-backoff' AND expires>?) ORDER BY checked_at,created_at LIMIT 1").bind(now-300,now-300,now),
   ]);
   if(pauses.results.length) return;
   const queued=queue.results[0];
-  if(queued) {await deliver(env,queued,queued.status==='sent');return;}
+  if(queued) {await deliverCompletion(env,queued);return;}
   const pending=pendingRows.results[0];
   if(pending) {
     await env.DB.prepare('UPDATE predictions SET checked_at=? WHERE match_id=?').bind(now,pending.match_id).run();
@@ -71,11 +68,20 @@ async function tick(env:Env):Promise<void> {
         .bind('result-provider-backoff','true',Math.ceil(Math.max(now+300,error.retryAt??0))).run();
       console.error('Result provider temporarily unavailable',error instanceof ProviderError?{status:error.status,reason:error.message}:'unknown');
     }
-    const recorded=JSON.parse(pending.payload).match;
-    const same=result && String(result.match_id)===pending.match_id && result.league_id===recorded.league_id
-      && result.radiant_team_id===recorded.radiant_team_id && result.dire_team_id===recorded.dire_team_id;
-    if(same && typeof result.radiant_win==='boolean') await env.DB.prepare("UPDATE predictions SET winner=?,result_status='queued' WHERE match_id=? AND result_status='pending'").bind(Number(result.radiant_win),pending.match_id).run();
+    const confirmed=result&&normalizeResult(result);
+    if(confirmed && await applyResults(env.DB,[confirmed],now))return;
   }
+}
+async function tick(env:Env):Promise<void> {
+  if(!env.STEAM_WEB_API_KEY||!env.TELEGRAM_BOT_TOKEN||!env.TELEGRAM_CHANNEL_ID)return;
+  const now=nowSeconds();
+  const [pauses,queue]=await env.DB.batch<any>([
+    env.DB.prepare("SELECT 1 FROM cache WHERE key IN ('telegram-backoff','provider-backoff') AND expires>?").bind(now),
+    env.DB.prepare("SELECT * FROM predictions WHERE status='queued' ORDER BY created_at LIMIT 1"),
+  ]);
+  if(pauses.results.length)return;
+  const queued=queue.results[0];
+  if(queued){await deliver(env,queued);return;}
   const [models,catalogs,known]=await env.DB.batch<any>([
     env.DB.prepare('SELECT a.version,m.payload FROM model_active a JOIN model_metadata m ON m.version=a.version WHERE a.id=1'),
     env.DB.prepare("SELECT payload FROM cache WHERE key='events' AND expires>?").bind(now),
@@ -124,18 +130,26 @@ export default {
     ctx.waitUntil((async()=>{
       const now=nowSeconds();
       const expiry=now+300;
-      const lease=env.CATALOG_ONLY==='true'?'catalog':'cron';
+      const lease=env.CATALOG_ONLY==='true'?'catalog':env.RESULTS_ONLY==='true'?'results':'cron';
       const claim=await env.DB.prepare("INSERT INTO leases VALUES(?,?) ON CONFLICT(key) DO UPDATE SET expires=excluded.expires WHERE leases.expires<?").bind(lease,expiry,now).run();
       if(!claim.meta.changes) return;
-      try {if(env.CATALOG_ONLY==='true')await refreshCatalog(env.DB,now);else await tick(env);}
+      try {if(env.CATALOG_ONLY==='true')await refreshCatalog(env.DB,now);else if(env.RESULTS_ONLY==='true')await resultTick(env);else await tick(env);}
       catch(error:any) {
-        await env.DB.prepare('INSERT OR REPLACE INTO cache VALUES(?,?,?)').bind('provider-backoff','true',now+Math.max(60,(error.retryAt ?? now+60)-now)).run();
+        await env.DB.prepare('INSERT OR REPLACE INTO cache VALUES(?,?,?)').bind(env.RESULTS_ONLY==='true'?'completion-backoff':'provider-backoff','true',now+Math.max(60,(error.retryAt ?? now+60)-now)).run();
         console.error('Scheduled operation failed',error instanceof TelegramFailure?'telegram':error?.name ?? 'provider');
       }
       finally {await env.DB.prepare("DELETE FROM leases WHERE key=? AND expires=?").bind(lease,expiry).run();}
     })());
   },
   async fetch(request:Request,env:Env):Promise<Response> {
+    if(new URL(request.url).pathname==='/admin/results/process' && request.method==='POST') {
+      if(!env.MODEL_UPDATE_SECRET || request.headers.get('Authorization')!==`Bearer ${env.MODEL_UPDATE_SECRET}`)return new Response('Forbidden',{status:403});
+      const now=nowSeconds(),expiry=now+300;
+      const claim=await env.DB.prepare("INSERT INTO leases VALUES('results',?) ON CONFLICT(key) DO UPDATE SET expires=excluded.expires WHERE leases.expires<?").bind(expiry,now).run();
+      if(!claim.meta.changes)return new Response('Busy',{status:409});
+      try{await resultTick(env);return Response.json({ok:true});}
+      finally{await env.DB.prepare("DELETE FROM leases WHERE key='results' AND expires=?").bind(expiry).run();}
+    }
     if(new URL(request.url).pathname==='/admin/results')return resultsApi(request,env);
     if(new URL(request.url).pathname==='/admin/model' && request.method==='POST') return updateModel(request,env);
     if(new URL(request.url).pathname==='/admin/catalog-refresh' && request.method==='POST') {

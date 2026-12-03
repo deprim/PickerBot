@@ -118,7 +118,7 @@ test('result provider treats 404 as pending and validates matching identity', as
   const fetchMock = t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 404 }));
   assert.equal(await fetchResult(123), null);
   fetchMock.mock.mockImplementation(async () => Response.json({ match_id: 123, radiant_win: false, leagueid: 42, radiant_team_id: 1, dire_team_id: 2 }));
-  assert.deepEqual(await fetchResult(123), { match_id: 123, radiant_win: false, league_id: 42, radiant_team_id: 1, dire_team_id: 2 });
+  assert.deepEqual(await fetchResult(123), { duration:null,match_id: 123, radiant_win: false, league_id: 42, radiant_team_id: 1, dire_team_id: 2 });
   fetchMock.mock.mockImplementation(async () => Response.json({ match_id: 124, radiant_win: true }));
   await assert.rejects(fetchResult(123), /identity mismatch/);
 });

@@ -6,21 +6,30 @@ export class TelegramFailure extends Error {
     super(message); this.retryAfter = retryAfter; this.uncertain = uncertain; this.retryable=retryable;
   }
 }
-export async function send(token: string, chat: string, text: string, reply?: number, html=false): Promise<number> {
-  let response: Response;
+async function telegram(token:string,method:string,payload:any,editing=false):Promise<any> {
+  let response:Response;
   try {
-    response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({chat_id:chat,text,parse_mode:html?'HTML':undefined,
-        link_preview_options:{is_disabled:true},reply_parameters: reply ? {message_id:reply,allow_sending_without_reply:true}:undefined}),
-      signal: AbortSignal.timeout(10000),
+    response=await fetch(`https://api.telegram.org/bot${token}/${method}`,{
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:AbortSignal.timeout(10000),
     });
-  } catch { throw new TelegramFailure('Telegram transport outcome unknown', 60, true); }
-  let body: any;
-  try { body = await response.json(); }
-  catch { throw new TelegramFailure('Telegram response outcome unknown',60,true); }
-  if (!body.ok) throw new TelegramFailure('Telegram rejected message',body.parameters?.retry_after ?? 60,response.status >= 500,response.status===429 || response.status>=500);
-  return body.result.message_id;
+  }catch{throw new TelegramFailure('Telegram transport outcome unknown',60,true);}
+  let body:any;
+  try{body=await response.json();}catch{throw new TelegramFailure('Telegram response outcome unknown',60,true);}
+  if(!body.ok) {
+    const code=Number(body.error_code)||response.status;
+    if(editing && code===400 && /message is not modified/i.test(body.description??''))return;
+    throw new TelegramFailure('Telegram rejected message',body.parameters?.retry_after??60,code>=500,code===429||code>=500);
+  }
+  return body.result;
+}
+export async function send(token:string,chat:string,text:string,reply?:number,html=false,strictReply=false):Promise<number> {
+  const result=await telegram(token,'sendMessage',{chat_id:chat,text,parse_mode:html?'HTML':undefined,
+    link_preview_options:{is_disabled:true},reply_parameters:reply?{message_id:reply,allow_sending_without_reply:!strictReply}:undefined});
+  if(!Number.isSafeInteger(result?.message_id)||result.message_id<=0)throw new TelegramFailure('Telegram message ID missing',60,true);
+  return result.message_id;
+}
+export async function edit(token:string,chat:string,messageId:number,text:string):Promise<void> {
+  await telegram(token,'editMessageText',{chat_id:chat,message_id:messageId,text,parse_mode:'HTML',link_preview_options:{is_disabled:true}},true);
 }
 export function statsText(rows: any[], now: number): string {
   const lines = ['Статистика опубликованных прогнозов'];

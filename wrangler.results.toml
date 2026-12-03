@@ -1,0 +1,17 @@
+name = "pickerbot-results"
+account_id = "4ef7da8185d50e36015e6ed50a1c7dce"
+main = "worker/index.ts"
+compatibility_date = "2026-12-03"
+workers_dev = false
+
+[vars]
+RESULTS_ONLY = "true"
+
+[triggers]
+crons = ["* * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "pickerbot"
+database_id = "7f3d3e90-81f0-4621-bc72-b7e07a230ed4"
+migrations_dir = "migrations"
