@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseLiveGame, matchEvent, quotes, fetchJson, fetchResult, discoverEvents, ProviderError } from './live.ts';
+import { parseLiveGame, matchEvent, quotes, fetchJson, fetchResult, discoverEvents, discoverEventPage, ProviderError } from './live.ts';
 
 const now = 1_796_300_000;
 function game() {
@@ -121,4 +121,23 @@ test('result provider treats 404 as pending and validates matching identity', as
   assert.deepEqual(await fetchResult(123), { match_id: 123, radiant_win: false, league_id: 42, radiant_team_id: 1, dire_team_id: 2 });
   fetchMock.mock.mockImplementation(async () => Response.json({ match_id: 124, radiant_win: true }));
   await assert.rejects(fetchResult(123), /identity mismatch/);
+});
+
+test('bounded catalog pages discard large metadata and advance through the internal loader', async t => {
+  t.mock.method(globalThis,'fetch',async (url:URL)=>{
+    assert.equal(url.searchParams.get('limit'),'1');
+    assert.equal(url.searchParams.get('after_cursor'),'next');
+    assert.ok(url.searchParams.get('start_time_min'));
+    return Response.json({events:[{...event(),description:'discard',markets:[...event().markets,{sportsMarketType:'spread'}]}],next_cursor:null});
+  });
+  const page=await discoverEventPage('next');
+  assert.equal(page.events[0].description,undefined);
+  assert.equal(page.events[0].markets.length,1);
+  const seen:(string|null)[]=[];
+  const events=await discoverEvents(async cursor=>{
+    seen.push(cursor);
+    return cursor===null?{...page,next_cursor:'next'}:page;
+  });
+  assert.deepEqual(seen,[null,'next']);
+  assert.equal(events.length,1);
 });

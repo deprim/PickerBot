@@ -86,7 +86,14 @@ jobs:
         if: ${{ !cancelled() && steps.check.outcome == 'success' }}
         run: |
           python -m model.train --out "$RUNNER_TEMP/pickerbot-model"
-          python -m model.package_worker --model "$RUNNER_TEMP/pickerbot-model" --out "$RUNNER_TEMP/pickerbot-model/worker-model.sql" --pooled-only --heroes worker/heroes.json
+          python -m model.package_worker --model "$RUNNER_TEMP/pickerbot-model" --out "$RUNNER_TEMP/pickerbot-model/worker-model.sql" --pooled-only --bucketed --heroes worker/heroes.json
+
+      - name: Refresh Worker model
+        if: ${{ !cancelled() && steps.train.outcome == 'success' }}
+        env:
+          MODEL_UPLOAD_URL: ${{ secrets.MODEL_UPLOAD_URL }}
+          MODEL_UPDATE_SECRET: ${{ secrets.MODEL_UPDATE_SECRET }}
+        run: python scripts/upload_model.py "$RUNNER_TEMP/pickerbot-model/worker-model.sql"
 
       - name: Upload model and evaluation
         if: ${{ !cancelled() && steps.train.outcome == 'success' }}

@@ -8,7 +8,7 @@ function database() {
  return {db,prepare(sql:string){const s=db.prepare(sql);let params:any[]=[];return {bind(...v:any[]){params=v;return this;},async first(){return s.get(...params)??null;},async all(){return {results:s.all(...params)};},async run(){return {meta:{changes:Number(s.run(...params).changes)}};}};},async batch(statements:any[]){return Promise.all(statements.map(s=>s.run()));}};
 }
 function queued(db:any) {db.exec(`INSERT INTO predictions(match_id,created_at,stars,a,b,payload) VALUES('7',1,3,.6,.4,'{"card":"immutable"}')`);}
-async function cron(env:any) {let job:Promise<any>|undefined;await app.scheduled({} as any,env,{waitUntil(p:Promise<any>){job=p;}} as any);await job;}
+async function cron(env:any) {let job:Promise<any>|undefined;await app.scheduled({} as any,{STEAM_WEB_API_KEY:'test',TELEGRAM_BOT_TOKEN:'test',TELEGRAM_CHANNEL_ID:'1',...env},{waitUntil(p:Promise<any>){job=p;}} as any);await job;}
 test('concurrent cron delivers queued card once and freezes stored probabilities',async()=>{
  const store=database();queued(store.db);let calls=0;const original=globalThis.fetch;
  globalThis.fetch=async()=>{calls++;return new Response(JSON.stringify({ok:true,result:{message_id:123}}));};

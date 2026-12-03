@@ -1,9 +1,16 @@
-import {neededKeys,evaluate} from './model.ts';
-import {parseLiveGame,matchEvent,discoverEvents,fetchLive,quotes,fetchResult} from './live.ts';
+import {parseLiveGame,matchEvent,discoverEvents,discoverEventPage,fetchLive,quotes,fetchResult} from './live.ts';
 import {send,aggregateStatsText,TelegramFailure} from './telegram.ts';
 import heroes from './heroes.json' with {type:'json'};
-interface Env { DB:D1Database; STEAM_WEB_API_KEY:string; TELEGRAM_BOT_TOKEN:string; TELEGRAM_CHANNEL_ID:string; TELEGRAM_WEBHOOK_SECRET:string; }
+import {updateModel} from './update.ts';
+import {predict} from './predict.ts';
+interface Env { DB:D1Database; SELF:Fetcher; STEAM_WEB_API_KEY:string; TELEGRAM_BOT_TOKEN:string; TELEGRAM_CHANNEL_ID:string; TELEGRAM_WEBHOOK_SECRET:string; MODEL_UPDATE_SECRET?:string; }
 const nowSeconds=()=>Math.floor(Date.now()/1000);
+async function internalJson(env:Env,path:string,body:any):Promise<any> {
+  const response=await env.SELF.fetch(`https://internal${path}`,{method:'POST',
+    headers:{Authorization:`Bearer ${env.MODEL_UPDATE_SECRET}`,'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(!response.ok)throw new Error('Internal provider operation failed');
+  return response.json();
+}
 async function cached(env:Env,key:string,ttl:number,loader:()=>Promise<any>):Promise<any> {
   const now=nowSeconds();
   const row=await env.DB.prepare('SELECT payload FROM cache WHERE key=? AND expires>?').bind(key,now).first<any>();
@@ -57,6 +64,10 @@ function makeCard(match:any,event:any,score:any,quote:any,metadata:any):string {
   return lines.join('\n').slice(0,4000);
 }
 async function tick(env:Env):Promise<void> {
+  if(!env.STEAM_WEB_API_KEY || !env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHANNEL_ID) {
+    console.log('Waiting for Steam and Telegram configuration');
+    return;
+  }
   const now=nowSeconds();
   const paused=await env.DB.prepare("SELECT 1 FROM cache WHERE key IN ('telegram-backoff','provider-backoff') AND expires>?").bind(now).first();
   if(paused) return;
@@ -77,26 +88,24 @@ async function tick(env:Env):Promise<void> {
   if(!active) return;
   const metadata=JSON.parse(active.payload);
   metadata.heroes=heroes;
-  const events=await cached(env,'events',300,discoverEvents);
-  const raw=await fetchLive(env.STEAM_WEB_API_KEY);
+  let refreshed=false;
+  const events=await cached(env,'events',300,()=>{
+    refreshed=true;
+    return discoverEvents(cursor=>internalJson(env,'/admin/catalog',{cursor}));
+  });
+  // Keep catalog refresh and prediction CPU in separate cron invocations.
+  if(refreshed)return;
+  const matches=await internalJson(env,'/admin/live',{});
   const known=await env.DB.prepare('SELECT match_id FROM predictions WHERE created_at>?').bind(now-86400).all<any>();
   const knownIds=new Set(known.results.map(row=>row.match_id));
-  for(const game of raw) {
-    const match:any=parseLiveGame(game,now);
-    if(!match) continue;
+  for(const match of matches) {
     const event:any=matchEvent(match,events);
     if(!event) continue;
     if(knownIds.has(String(match.match_id))) continue;
     // Steam omits patch. Use pooled history and explicitly disclose the missing patch.
     match.patch='';
-    const entries=new Map<string,any>();
-    const keys=neededKeys(match);
-    for(let i=0;i<keys.length;i+=90) {
-      const page=keys.slice(i,i+90);
-      const rows=await env.DB.prepare(`SELECT key,payload FROM model_entries WHERE version=? AND key IN (${page.map(()=>'?').join(',')})`).bind(active.version,...page).all<any>();
-      for(const row of rows.results) entries.set(row.key,JSON.parse(row.payload));
-    }
-    const score:any=evaluate(match,metadata,entries,now);
+    const score=await internalJson(env,'/admin/probe',match);
+    if(score.version!==active.version)return;
     let quote:any=null;
     if(event.radiantToken && event.direToken) {
       try {
@@ -107,6 +116,8 @@ async function tick(env:Env):Promise<void> {
       } catch {console.error('Map quote temporarily unavailable');}
     }
     const card=makeCard(match,event,score,quote,metadata);
+    const stillActive=await env.DB.prepare('SELECT version FROM model_active WHERE id=1').first<any>();
+    if(stillActive?.version!==active.version) return;
     const payload=JSON.stringify({match,event,score,quote,card,model_version:active.version});
     const inserted=await env.DB.prepare('INSERT OR IGNORE INTO predictions(match_id,created_at,stars,a,b,market,payload) VALUES(?,?,?,?,?,?,?)')
       .bind(String(match.match_id),now,score.stars,score.a,score.b,quote?.p ?? null,payload).run();
@@ -131,6 +142,27 @@ export default {
     })());
   },
   async fetch(request:Request,env:Env):Promise<Response> {
+    if(new URL(request.url).pathname==='/admin/model' && request.method==='POST') return updateModel(request,env);
+    if(new URL(request.url).pathname==='/admin/live' && request.method==='POST') {
+      if(!env.MODEL_UPDATE_SECRET || request.headers.get('Authorization')!==`Bearer ${env.MODEL_UPDATE_SECRET}`) return new Response('Forbidden',{status:403});
+      const now=nowSeconds();
+      return Response.json((await fetchLive(env.STEAM_WEB_API_KEY)).map(game=>parseLiveGame(game,now)).filter(Boolean));
+    }
+    if(new URL(request.url).pathname==='/admin/catalog' && request.method==='POST') {
+      if(!env.MODEL_UPDATE_SECRET || request.headers.get('Authorization')!==`Bearer ${env.MODEL_UPDATE_SECRET}`) return new Response('Forbidden',{status:403});
+      const {cursor}=await request.json() as any;
+      if(cursor!==null && (typeof cursor!=='string' || cursor.length>2000)) return new Response('Invalid cursor',{status:400});
+      return Response.json(await discoverEventPage(cursor));
+    }
+    if(new URL(request.url).pathname==='/admin/probe' && request.method==='POST') {
+      if(!env.MODEL_UPDATE_SECRET || request.headers.get('Authorization')!==`Bearer ${env.MODEL_UPDATE_SECRET}`) return new Response('Forbidden',{status:403});
+      const body=await request.text();
+      if(body.length>32000) return new Response('Too large',{status:413});
+      const active=await env.DB.prepare('SELECT a.version,m.payload FROM model_active a JOIN model_metadata m ON m.version=a.version WHERE a.id=1').first<any>();
+      if(!active)return new Response('Model pending',{status:503});
+      const {score}=await predict(env.DB,active,JSON.parse(body),nowSeconds());
+      return Response.json({...score,version:active.version});
+    }
     if(new URL(request.url).pathname!=='/telegram' || request.method!=='POST') return new Response('PickerBot');
     if(!env.TELEGRAM_WEBHOOK_SECRET || request.headers.get('X-Telegram-Bot-Api-Secret-Token')!==env.TELEGRAM_WEBHOOK_SECRET) return new Response('Forbidden',{status:403});
     const update:any=await request.json();

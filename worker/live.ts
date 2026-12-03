@@ -169,12 +169,12 @@ function compact(raw: unknown, fields: string[]): JsonRecord {
   const record = object(raw);
   return Object.fromEntries(fields.filter(key => record[key] !== undefined).map(key => [key, record[key]]));
 }
-export async function discoverEvents(): Promise<JsonRecord[]> {
+export async function discoverEvents(pageLoader?: (cursor:string|null)=>Promise<any>): Promise<JsonRecord[]> {
   const url = new URL('https://gamma-api.polymarket.com/events/keyset');
   for (const [k, v] of Object.entries({ series_id: '10309', active: 'true', closed: 'false', limit: '100' })) url.searchParams.set(k, v);
   const events = new Map<string, JsonRecord>(), cursors = new Set<string>();
-  for (let page = 0; page < 4; page++) {
-    const payload = await fetchJson(url);
+  for (let page = 0; page < (pageLoader ? 20 : 4); page++) {
+    const payload = pageLoader ? await pageLoader(url.searchParams.get('after_cursor')) : await fetchJson(url);
     if (!Array.isArray(payload?.events)) throw new ProviderError('Gamma response has no events array');
     for (const raw of payload.events) {
       const event = compact(raw, eventFields);
@@ -188,6 +188,19 @@ export async function discoverEvents(): Promise<JsonRecord[]> {
     cursors.add(cursor); url.searchParams.set('after_cursor', cursor);
   }
   return [...events.values()];
+}
+
+export async function discoverEventPage(cursor:string|null):Promise<any> {
+  const url=new URL('https://gamma-api.polymarket.com/events/keyset');
+  const now=Date.now();
+  for(const [key,value] of Object.entries({series_id:'10309',active:'true',closed:'false',limit:'1',
+    start_time_min:new Date(now-12*3600000).toISOString(),start_time_max:new Date(now+24*3600000).toISOString()})) url.searchParams.set(key,value);
+  if(cursor)url.searchParams.set('after_cursor',cursor);
+  const payload=await fetchJson(url);
+  if(!Array.isArray(payload?.events))throw new ProviderError('Gamma response has no events array');
+  return {events:payload.events.map((raw:any)=>({...compact(raw,eventFields),
+    markets:list(object(raw).markets).filter(m=>['moneyline','child_moneyline'].includes(object(m).sportsMarketType)).map(m=>compact(m,marketFields))})),
+    next_cursor:payload.next_cursor};
 }
 
 function prices(levels: unknown): number[] {
