@@ -1,9 +1,10 @@
-import {parseLiveGame,eventMatcher,discoverEvents,discoverEventPage,fetchLive,quotes,fetchResult} from './live.ts';
+import {parseLiveGame,eventMatcher,discoverEventPage,fetchLive,quotes,fetchResult} from './live.ts';
+import {refreshCatalog} from './catalog.ts';
 import {send,aggregateStatsText,TelegramFailure} from './telegram.ts';
 import heroes from './heroes.json' with {type:'json'};
 import {updateModel} from './update.ts';
 import {predict} from './predict.ts';
-interface Env { DB:D1Database; SELF:Fetcher; STEAM_WEB_API_KEY:string; TELEGRAM_BOT_TOKEN:string; TELEGRAM_CHANNEL_ID:string; TELEGRAM_WEBHOOK_SECRET:string; MODEL_UPDATE_SECRET?:string; }
+interface Env { DB:D1Database; SELF:Fetcher; STEAM_WEB_API_KEY:string; TELEGRAM_BOT_TOKEN:string; TELEGRAM_CHANNEL_ID:string; TELEGRAM_WEBHOOK_SECRET:string; MODEL_UPDATE_SECRET?:string; CATALOG_ONLY?:string; }
 const nowSeconds=()=>Math.floor(Date.now()/1000);
 async function internalJson(env:Env,path:string,body:any):Promise<any> {
   const response=await env.SELF.fetch(`https://internal${path}`,{method:'POST',
@@ -88,13 +89,9 @@ async function tick(env:Env):Promise<void> {
   if(!active) return;
   const metadata=JSON.parse(active.payload);
   metadata.heroes=heroes;
-  let refreshed=false;
-  const events=await cached(env,'events',300,()=>{
-    refreshed=true;
-    return discoverEvents(cursor=>internalJson(env,'/admin/catalog',{cursor}));
-  });
-  // Keep catalog refresh and prediction CPU in separate cron invocations.
-  if(refreshed)return;
+  const catalog=await env.DB.prepare("SELECT payload FROM cache WHERE key='events' AND expires>?").bind(now).first<any>();
+  if(!catalog)return;
+  const events=JSON.parse(catalog.payload);
   const matches=await internalJson(env,'/admin/live',{});
   const known=await env.DB.prepare('SELECT match_id FROM predictions WHERE created_at>?').bind(now-86400).all<any>();
   const knownIds=new Set(known.results.map(row=>row.match_id));
@@ -132,18 +129,27 @@ export default {
     ctx.waitUntil((async()=>{
       const now=nowSeconds();
       const expiry=now+300;
-      const claim=await env.DB.prepare("INSERT INTO leases VALUES('cron',?) ON CONFLICT(key) DO UPDATE SET expires=excluded.expires WHERE leases.expires<?").bind(expiry,now).run();
+      const lease=env.CATALOG_ONLY==='true'?'catalog':'cron';
+      const claim=await env.DB.prepare("INSERT INTO leases VALUES(?,?) ON CONFLICT(key) DO UPDATE SET expires=excluded.expires WHERE leases.expires<?").bind(lease,expiry,now).run();
       if(!claim.meta.changes) return;
-      try {await tick(env);}
+      try {if(env.CATALOG_ONLY==='true')await refreshCatalog(env.DB,now);else await tick(env);}
       catch(error:any) {
         await env.DB.prepare('INSERT OR REPLACE INTO cache VALUES(?,?,?)').bind('provider-backoff','true',now+Math.max(60,(error.retryAt ?? now+60)-now)).run();
         console.error('Scheduled operation failed',error instanceof TelegramFailure?'telegram':error?.name ?? 'provider');
       }
-      finally {await env.DB.prepare("DELETE FROM leases WHERE key='cron' AND expires=?").bind(expiry).run();}
+      finally {await env.DB.prepare("DELETE FROM leases WHERE key=? AND expires=?").bind(lease,expiry).run();}
     })());
   },
   async fetch(request:Request,env:Env):Promise<Response> {
     if(new URL(request.url).pathname==='/admin/model' && request.method==='POST') return updateModel(request,env);
+    if(new URL(request.url).pathname==='/admin/catalog-refresh' && request.method==='POST') {
+      if(!env.MODEL_UPDATE_SECRET || request.headers.get('Authorization')!==`Bearer ${env.MODEL_UPDATE_SECRET}`) return new Response('Forbidden',{status:403});
+      const now=nowSeconds(),expiry=now+300;
+      const claim=await env.DB.prepare("INSERT INTO leases VALUES('catalog',?) ON CONFLICT(key) DO UPDATE SET expires=excluded.expires WHERE leases.expires<?").bind(expiry,now).run();
+      if(!claim.meta.changes)return new Response('Busy',{status:409});
+      try {await refreshCatalog(env.DB,now);return Response.json({ok:true});}
+      finally {await env.DB.prepare("DELETE FROM leases WHERE key='catalog' AND expires=?").bind(expiry).run();}
+    }
     if(new URL(request.url).pathname==='/admin/live' && request.method==='POST') {
       if(!env.MODEL_UPDATE_SECRET || request.headers.get('Authorization')!==`Bearer ${env.MODEL_UPDATE_SECRET}`) return new Response('Forbidden',{status:403});
       const now=nowSeconds();

@@ -119,8 +119,16 @@ export function evaluate(match: Match, metadata: Metadata, entries: Map<string, 
     }
     lineupProfiles.set(hero, prior);
   }
-  const fit = (lineup: number[], profiles: Map<number, number[]>) => Math.max(...POSITIONS.map(assignment =>
-    sum(lineup.map((h, i) => profiles.get(h)![3 + assignment[i]])))) / 5;
+  const fit = (lineup: number[], profiles: Map<number, number[]>) => {
+    const [a,b,c,d,e]=lineup.map(hero=>profiles.get(hero)!);
+    let best=-Infinity;
+    // Enumerate the same assignments without allocating 120 temporary arrays per fit.
+    for(const position of POSITIONS) {
+      const value=a[3+position[0]]+b[3+position[1]]+c[3+position[2]]+d[3+position[3]]+e[3+position[4]];
+      if(value>best)best=value;
+    }
+    return best/5;
+  };
   const sideFeatures: Record<string, Record<string, number>> = {};
   for (const side of SIDES) {
     const lineup = draft[side];

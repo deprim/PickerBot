@@ -4,6 +4,12 @@ main = "worker/index.ts"
 compatibility_date = "2026-12-03"
 workers_dev = false
 
+[vars]
+CATALOG_ONLY = "true"
+
+[triggers]
+crons = ["* * * * *"]
+
 [[d1_databases]]
 binding = "DB"
 database_name = "pickerbot"
