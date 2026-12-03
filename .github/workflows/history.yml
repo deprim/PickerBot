@@ -1,0 +1,98 @@
+name: Collect Dota 2 history
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pickerbot-history-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install model dependencies
+        run: "python -m pip install --only-binary=:all: -r requirements-model.txt"
+
+      - name: Test collection and models
+        run: python -W error::ResourceWarning -m unittest discover -s tests -v
+
+      - name: Check Worker
+        run: |
+          npm ci --include=dev --ignore-scripts
+          npm run check
+          npm test
+
+      - name: Restore SQLite checkpoint
+        id: restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .pickerbot/history.sqlite3
+          key: pickerbot-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: pickerbot-history-v1-
+
+      - name: Collect match and market history
+        id: collect
+        run: |
+          if [ -f .pickerbot/history.sqlite3 ]; then
+            python -m history.collect
+          else
+            python -m history.collect --max-days 210
+          fi
+
+      - name: Check SQLite after collection
+        id: check
+        if: ${{ !cancelled() && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure') && hashFiles('.pickerbot/history.sqlite3') != '' }}
+        run: |
+          python - <<'PY'
+          import sqlite3
+          from contextlib import closing
+          uri = "file:.pickerbot/history.sqlite3?mode=rw"
+          with closing(sqlite3.connect(uri, uri=True)) as db:
+              if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                  raise SystemExit("SQLite checkpoint failed quick_check")
+              if db.execute("PRAGMA foreign_key_check").fetchone():
+                  raise SystemExit("SQLite checkpoint failed foreign_key_check")
+          PY
+
+      - name: Save SQLite checkpoint
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .pickerbot/history.sqlite3
+          key: ${{ steps.restore.outputs.cache-primary-key }}
+
+      - name: Run walk-forward and export models
+        id: train
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: |
+          python -m model.train --out "$RUNNER_TEMP/pickerbot-model"
+          python -m model.package_worker --model "$RUNNER_TEMP/pickerbot-model" --out "$RUNNER_TEMP/pickerbot-model/worker-model.sql" --pooled-only --heroes worker/heroes.json
+
+      - name: Upload model and evaluation
+        if: ${{ !cancelled() && steps.train.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pickerbot-model-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pickerbot-model/
+          retention-days: 7
+          if-no-files-found: error

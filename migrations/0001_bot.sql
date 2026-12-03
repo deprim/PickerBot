@@ -1,0 +1,11 @@
+CREATE TABLE IF NOT EXISTS model_entries(version TEXT NOT NULL,key TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(version,key)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS predictions(match_id TEXT PRIMARY KEY,created_at INTEGER NOT NULL,stars INTEGER NOT NULL,a REAL NOT NULL,b REAL NOT NULL,market REAL,payload TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'queued',message_id INTEGER,winner INTEGER,result_status TEXT NOT NULL DEFAULT 'pending',result_message_id INTEGER);
+CREATE INDEX IF NOT EXISTS predictions_pending ON predictions(status,created_at);
+CREATE INDEX IF NOT EXISTS predictions_results ON predictions(result_status,created_at);
+CREATE TABLE IF NOT EXISTS updates(update_id INTEGER PRIMARY KEY,created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS cache(key TEXT PRIMARY KEY,payload TEXT NOT NULL,expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS model_metadata(version TEXT PRIMARY KEY,payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS model_active(id INTEGER PRIMARY KEY CHECK(id=1),version TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS leases(key TEXT PRIMARY KEY,expires INTEGER NOT NULL);
+ALTER TABLE predictions ADD COLUMN checked_at INTEGER NOT NULL DEFAULT 0;

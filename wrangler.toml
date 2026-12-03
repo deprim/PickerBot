@@ -1,0 +1,12 @@
+name = "pickerbot"
+main = "worker/index.ts"
+compatibility_date = "2026-12-03"
+
+[triggers]
+crons = ["* * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "pickerbot"
+database_id = "replace-at-stage-4"
+migrations_dir = "migrations"
